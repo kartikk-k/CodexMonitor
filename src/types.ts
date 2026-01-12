@@ -3,7 +3,7 @@ export type WorkspaceInfo = {
   name: string;
   path: string;
   connected: boolean;
-  codex_bin?: string | null;
+  claude_bin?: string | null;
 };
 
 export type AppServerEvent = {

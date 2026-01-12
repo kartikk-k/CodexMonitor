@@ -444,7 +444,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "codex-monitor"
+name = "claude-monitor"
 version = "0.1.0"
 dependencies = [
  "git2",

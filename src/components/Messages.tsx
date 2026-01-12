@@ -245,7 +245,7 @@ export function Messages({ items, isThinking }: MessagesProps) {
         );
       })}
       {isThinking && (
-        <div className="thinking">Codex is thinking...</div>
+        <div className="thinking">Claude is thinking...</div>
       )}
       {!items.length && (
         <div className="empty messages-empty">

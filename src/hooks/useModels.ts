@@ -79,7 +79,7 @@ export function useModels({ activeWorkspace, onDebug }: UseModelsOptions) {
       setModels(data);
       lastFetchedWorkspaceId.current = workspaceId;
       const preferredModel =
-        data.find((model) => model.model === "gpt-5.2-codex") ?? null;
+        data.find((model) => model.model.includes("claude") || model.model.includes("sonnet") || model.model.includes("opus")) ?? null;
       const defaultModel =
         preferredModel ?? data.find((model) => model.isDefault) ?? data[0] ?? null;
       if (defaultModel) {

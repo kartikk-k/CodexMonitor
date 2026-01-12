@@ -17,9 +17,9 @@ export async function listWorkspaces(): Promise<WorkspaceInfo[]> {
 
 export async function addWorkspace(
   path: string,
-  codex_bin: string | null,
+  claude_bin: string | null,
 ): Promise<WorkspaceInfo> {
-  return invoke<WorkspaceInfo>("add_workspace", { path, codex_bin });
+  return invoke<WorkspaceInfo>("add_workspace", { path, claude_bin });
 }
 
 export async function connectWorkspace(id: string): Promise<void> {

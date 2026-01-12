@@ -1,7 +1,7 @@
-# CodexMonitor Agent Guide
+# ClaudeMonitor Agent Guide
 
 ## Project Summary
-CodexMonitor is a macOS Tauri app that orchestrates Codex agents across local workspaces. The frontend is React + Vite; the backend is a Tauri Rust process that spawns `codex app-server` per workspace and streams JSON-RPC events.
+ClaudeMonitor is a macOS Tauri app that orchestrates Claude Code agents across local workspaces. The frontend is React + Vite; the backend is a Tauri Rust process that spawns `claude app-server` per workspace and streams JSON-RPC events.
 
 ## Key Paths
 
@@ -27,7 +27,7 @@ CodexMonitor is a macOS Tauri app that orchestrates Codex agents across local wo
 
 ## App-Server Flow
 
-- Backend spawns `codex app-server` using the `codex` binary.
+- Backend spawns `claude app-server` using the `claude` binary.
 - Initializes with `initialize` request and `initialized` notification.
 - Streams JSON-RPC notifications over stdout; request/response pairs use `id`.
 - Approval requests arrive as server-initiated JSON-RPC requests.

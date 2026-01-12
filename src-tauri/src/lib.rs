@@ -77,7 +77,7 @@ struct WorkspaceEntry {
     id: String,
     name: String,
     path: String,
-    codex_bin: Option<String>,
+    claude_bin: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -86,7 +86,7 @@ struct WorkspaceInfo {
     name: String,
     path: String,
     connected: bool,
-    codex_bin: Option<String>,
+    claude_bin: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -181,7 +181,7 @@ async fn spawn_workspace_session(
     entry: WorkspaceEntry,
     app_handle: AppHandle,
 ) -> Result<Arc<WorkspaceSession>, String> {
-    let mut command = Command::new(entry.codex_bin.clone().unwrap_or_else(|| "codex".into()));
+    let mut command = Command::new(entry.claude_bin.clone().unwrap_or_else(|| "claude".into()));
     command.arg("app-server");
     command.stdin(std::process::Stdio::piped());
     command.stdout(std::process::Stdio::piped());
@@ -215,7 +215,7 @@ async fn spawn_workspace_session(
                     let payload = AppServerEvent {
                         workspace_id: workspace_id.clone(),
                         message: json!({
-                            "method": "codex/parseError",
+                            "method": "claude/parseError",
                             "params": { "error": err.to_string(), "raw": line },
                         }),
                     };
@@ -263,7 +263,7 @@ async fn spawn_workspace_session(
             let payload = AppServerEvent {
                 workspace_id: workspace_id.clone(),
                 message: json!({
-                    "method": "codex/stderr",
+                    "method": "claude/stderr",
                     "params": { "message": line },
                 }),
             };
@@ -273,8 +273,8 @@ async fn spawn_workspace_session(
 
     let init_params = json!({
         "clientInfo": {
-            "name": "codex_monitor",
-            "title": "CodexMonitor",
+            "name": "claude_monitor",
+            "title": "ClaudeMonitor",
             "version": "0.1.0"
         }
     });
@@ -284,7 +284,7 @@ async fn spawn_workspace_session(
     let payload = AppServerEvent {
         workspace_id: entry.id.clone(),
         message: json!({
-            "method": "codex/connected",
+            "method": "claude/connected",
             "params": { "workspaceId": entry.id.clone() }
         }),
     };
@@ -303,7 +303,7 @@ async fn list_workspaces(state: State<'_, AppState>) -> Result<Vec<WorkspaceInfo
             id: entry.id.clone(),
             name: entry.name.clone(),
             path: entry.path.clone(),
-            codex_bin: entry.codex_bin.clone(),
+            claude_bin: entry.claude_bin.clone(),
             connected: sessions.contains_key(&entry.id),
         });
     }
@@ -314,7 +314,7 @@ async fn list_workspaces(state: State<'_, AppState>) -> Result<Vec<WorkspaceInfo
 #[tauri::command]
 async fn add_workspace(
     path: String,
-    codex_bin: Option<String>,
+    claude_bin: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<WorkspaceInfo, String> {
@@ -327,7 +327,7 @@ async fn add_workspace(
         id: Uuid::new_v4().to_string(),
         name: name.clone(),
         path: path.clone(),
-        codex_bin,
+        claude_bin,
     };
 
     let session = spawn_workspace_session(entry.clone(), app).await?;
@@ -347,7 +347,7 @@ async fn add_workspace(
         id: entry.id,
         name: entry.name,
         path: entry.path,
-        codex_bin: entry.codex_bin,
+        claude_bin: entry.claude_bin,
         connected: true,
     })
 }

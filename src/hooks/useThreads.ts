@@ -696,7 +696,7 @@ export function useThreads({
       onAppServerEvent: (event) => {
         const method = String(event.message?.method ?? "");
         const inferredSource =
-          method === "codex/stderr" ? "stderr" : "event";
+          method === "claude/stderr" ? "stderr" : "event";
         onDebug?.({
           id: `${Date.now()}-server-event`,
           timestamp: Date.now(),

@@ -43,7 +43,7 @@ export function useAppServerEvents(handlers: AppServerEventHandlers) {
       const { workspace_id, message } = event.payload;
       const method = String(message.method ?? "");
 
-      if (method === "codex/connected") {
+      if (method === "claude/connected") {
         handlers.onWorkspaceConnected?.(workspace_id);
         return;
       }
