@@ -1,14 +1,13 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use git2::{DiffOptions, Repository, Status, StatusOptions, Tree};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -89,58 +88,28 @@ struct WorkspaceInfo {
     claude_bin: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct ThreadInfo {
+    id: String,
+    workspace_id: String,
+    preview: Option<String>,
+    created_at: u64,
+}
+
 #[derive(Serialize, Clone)]
 struct AppServerEvent {
     workspace_id: String,
     message: Value,
 }
 
-struct WorkspaceSession {
+struct WorkspaceState {
     entry: WorkspaceEntry,
-    child: Mutex<Child>,
-    stdin: Mutex<ChildStdin>,
-    pending: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
-    next_id: AtomicU64,
-}
-
-impl WorkspaceSession {
-    async fn write_message(&self, value: Value) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().await;
-        let mut line = serde_json::to_string(&value).map_err(|e| e.to_string())?;
-        line.push('\n');
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    async fn send_request(&self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-        self.write_message(json!({ "id": id, "method": method, "params": params }))
-            .await?;
-        rx.await.map_err(|_| "request canceled".to_string())
-    }
-
-    async fn send_notification(&self, method: &str, params: Option<Value>) -> Result<(), String> {
-        let value = if let Some(params) = params {
-            json!({ "method": method, "params": params })
-        } else {
-            json!({ "method": method })
-        };
-        self.write_message(value).await
-    }
-
-    async fn send_response(&self, id: u64, result: Value) -> Result<(), String> {
-        self.write_message(json!({ "id": id, "result": result }))
-            .await
-    }
+    threads: Vec<ThreadInfo>,
 }
 
 struct AppState {
     workspaces: Mutex<HashMap<String, WorkspaceEntry>>,
-    sessions: Mutex<HashMap<String, Arc<WorkspaceSession>>>,
+    workspace_states: Mutex<HashMap<String, WorkspaceState>>,
     storage_path: PathBuf,
 }
 
@@ -154,7 +123,7 @@ impl AppState {
         let workspaces = read_workspaces(&storage_path).unwrap_or_default();
         Self {
             workspaces: Mutex::new(workspaces),
-            sessions: Mutex::new(HashMap::new()),
+            workspace_states: Mutex::new(HashMap::new()),
             storage_path,
         }
     }
@@ -177,126 +146,446 @@ fn write_workspaces(path: &PathBuf, entries: &[WorkspaceEntry]) -> Result<(), St
     std::fs::write(path, data).map_err(|e| e.to_string())
 }
 
-async fn spawn_workspace_session(
-    entry: WorkspaceEntry,
+fn get_threads_path(storage_path: &PathBuf, workspace_id: &str) -> PathBuf {
+    storage_path
+        .parent()
+        .unwrap_or(storage_path)
+        .join(format!("threads_{}.json", workspace_id))
+}
+
+fn read_threads(storage_path: &PathBuf, workspace_id: &str) -> Vec<ThreadInfo> {
+    let path = get_threads_path(storage_path, workspace_id);
+    if !path.exists() {
+        return Vec::new();
+    }
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|data| serde_json::from_str(&data).ok())
+        .unwrap_or_default()
+}
+
+fn write_threads(storage_path: &PathBuf, workspace_id: &str, threads: &[ThreadInfo]) -> Result<(), String> {
+    let path = get_threads_path(storage_path, workspace_id);
+    let data = serde_json::to_string_pretty(threads).map_err(|e| e.to_string())?;
+    std::fs::write(path, data).map_err(|e| e.to_string())
+}
+
+/// Convert Claude Code NDJSON message to app-server event format
+fn convert_claude_message_to_event(
+    workspace_id: &str,
+    thread_id: &str,
+    msg: &Value,
+    item_counter: &mut u64,
+) -> Vec<Value> {
+    let mut events = Vec::new();
+    let msg_type = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+    match msg_type {
+        "system" => {
+            // System init message - extract model info
+            if let Some(model) = msg.get("model") {
+                events.push(json!({
+                    "method": "claude/systemInit",
+                    "params": {
+                        "threadId": thread_id,
+                        "model": model,
+                        "sessionId": msg.get("session_id"),
+                    }
+                }));
+            }
+        }
+        "assistant" => {
+            // Assistant response - convert to agent message
+            let content = msg.get("content").and_then(|c| c.as_array());
+            if let Some(content_blocks) = content {
+                for block in content_blocks {
+                    let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                    match block_type {
+                        "text" => {
+                            let text = block.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                            let item_id = format!("msg-{}", *item_counter);
+                            *item_counter += 1;
+
+                            // Emit item started
+                            events.push(json!({
+                                "method": "item/started",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "item": {
+                                        "id": item_id,
+                                        "type": "agentMessage",
+                                    }
+                                }
+                            }));
+
+                            // Emit message delta
+                            events.push(json!({
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "itemId": item_id,
+                                    "delta": text,
+                                }
+                            }));
+
+                            // Emit item completed
+                            events.push(json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "item": {
+                                        "id": item_id,
+                                        "type": "agentMessage",
+                                        "text": text,
+                                    }
+                                }
+                            }));
+                        }
+                        "tool_use" => {
+                            let tool_name = block.get("name").and_then(|n| n.as_str()).unwrap_or("unknown");
+                            let tool_input = block.get("input");
+                            let item_id = format!("tool-{}", *item_counter);
+                            *item_counter += 1;
+
+                            events.push(json!({
+                                "method": "item/started",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "item": {
+                                        "id": item_id,
+                                        "type": "commandExecution",
+                                        "command": [tool_name],
+                                    }
+                                }
+                            }));
+
+                            events.push(json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "item": {
+                                        "id": item_id,
+                                        "type": "commandExecution",
+                                        "command": [tool_name],
+                                        "status": "completed",
+                                        "aggregatedOutput": serde_json::to_string_pretty(&tool_input).unwrap_or_default(),
+                                    }
+                                }
+                            }));
+                        }
+                        "thinking" => {
+                            let thinking = block.get("thinking").and_then(|t| t.as_str()).unwrap_or("");
+                            let item_id = format!("reasoning-{}", *item_counter);
+                            *item_counter += 1;
+
+                            events.push(json!({
+                                "method": "item/started",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "item": {
+                                        "id": item_id,
+                                        "type": "reasoning",
+                                    }
+                                }
+                            }));
+
+                            events.push(json!({
+                                "method": "item/reasoning/textDelta",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "itemId": item_id,
+                                    "delta": thinking,
+                                }
+                            }));
+
+                            events.push(json!({
+                                "method": "item/completed",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "item": {
+                                        "id": item_id,
+                                        "type": "reasoning",
+                                        "content": [thinking],
+                                    }
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        "stream_event" => {
+            // Streaming token updates
+            if let Some(event) = msg.get("event") {
+                let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if event_type == "content_block_delta" {
+                    if let Some(delta) = event.get("delta") {
+                        let delta_type = delta.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if delta_type == "text_delta" {
+                            let text = delta.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                            let item_id = format!("stream-{}", *item_counter);
+
+                            events.push(json!({
+                                "method": "item/agentMessage/delta",
+                                "params": {
+                                    "threadId": thread_id,
+                                    "itemId": item_id,
+                                    "delta": text,
+                                }
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        "result" => {
+            // Final result with metrics - just log it
+            events.push(json!({
+                "method": "claude/result",
+                "params": {
+                    "threadId": thread_id,
+                    "totalCostUsd": msg.get("total_cost_usd"),
+                    "inputTokens": msg.get("input_tokens"),
+                    "outputTokens": msg.get("output_tokens"),
+                }
+            }));
+        }
+        "user" => {
+            // Tool results - usually internal
+        }
+        _ => {}
+    }
+
+    events
+}
+
+/// Spawn claude CLI for a single turn and stream results
+async fn run_claude_turn(
+    entry: &WorkspaceEntry,
+    thread_id: &str,
+    prompt: &str,
+    model: Option<&str>,
+    permission_mode: &str,
+    is_resume: bool,
     app_handle: AppHandle,
-) -> Result<Arc<WorkspaceSession>, String> {
+) -> Result<(), String> {
+    let workspace_id = entry.id.clone();
+    let thread_id_clone = thread_id.to_string();
+
     let mut command = Command::new(entry.claude_bin.clone().unwrap_or_else(|| "claude".into()));
-    command.arg("app-server");
-    command.stdin(std::process::Stdio::piped());
+
+    // Basic flags for non-interactive mode
+    command.arg("-p"); // Print mode (non-interactive)
+    command.arg("--output-format").arg("stream-json");
+    command.arg("--include-partial-messages");
+
+    // Set working directory
+    command.current_dir(&entry.path);
+
+    // Session management
+    if is_resume {
+        command.arg("--resume").arg(thread_id);
+    } else {
+        command.arg("--session-id").arg(thread_id);
+    }
+
+    // Model selection
+    if let Some(m) = model {
+        command.arg("--model").arg(m);
+    }
+
+    // Permission mode mapping
+    match permission_mode {
+        "full-access" => {
+            command.arg("--dangerously-skip-permissions");
+        }
+        "read-only" => {
+            command.arg("--permission-mode").arg("plan");
+        }
+        _ => {
+            command.arg("--permission-mode").arg("default");
+        }
+    }
+
+    // Add the prompt
+    command.arg(prompt);
+
     command.stdout(std::process::Stdio::piped());
     command.stderr(std::process::Stdio::piped());
 
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let stdin = child.stdin.take().ok_or("missing stdin")?;
+    let mut child = command.spawn().map_err(|e| format!("Failed to spawn claude: {}", e))?;
     let stdout = child.stdout.take().ok_or("missing stdout")?;
     let stderr = child.stderr.take().ok_or("missing stderr")?;
 
-    let session = Arc::new(WorkspaceSession {
-        entry: entry.clone(),
-        child: Mutex::new(child),
-        stdin: Mutex::new(stdin),
-        pending: Mutex::new(HashMap::new()),
-        next_id: AtomicU64::new(1),
+    // Emit turn started
+    let _ = app_handle.emit("app-server-event", AppServerEvent {
+        workspace_id: workspace_id.clone(),
+        message: json!({
+            "method": "turn/started",
+            "params": {
+                "turn": {
+                    "threadId": thread_id_clone,
+                }
+            }
+        }),
     });
 
-    let session_clone = Arc::clone(&session);
-    let workspace_id = entry.id.clone();
-    let app_handle_clone = app_handle.clone();
-    tauri::async_runtime::spawn(async move {
+    let app_handle_stdout = app_handle.clone();
+    let workspace_id_stdout = workspace_id.clone();
+    let thread_id_stdout = thread_id_clone.clone();
+
+    // Stream stdout (NDJSON)
+    let stdout_handle = tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
+        let mut item_counter = 0u64;
+        let mut current_message_id: Option<String> = None;
+
         while let Ok(Some(line)) = lines.next_line().await {
             if line.trim().is_empty() {
                 continue;
             }
-            let value: Value = match serde_json::from_str(&line) {
-                Ok(value) => value,
+
+            let msg: Value = match serde_json::from_str(&line) {
+                Ok(v) => v,
                 Err(err) => {
-                    let payload = AppServerEvent {
-                        workspace_id: workspace_id.clone(),
+                    let _ = app_handle_stdout.emit("app-server-event", AppServerEvent {
+                        workspace_id: workspace_id_stdout.clone(),
                         message: json!({
                             "method": "claude/parseError",
-                            "params": { "error": err.to_string(), "raw": line },
+                            "params": { "error": err.to_string(), "raw": line }
                         }),
-                    };
-                    let _ = app_handle_clone.emit("app-server-event", payload);
+                    });
                     continue;
                 }
             };
 
-            let maybe_id = value.get("id").and_then(|id| id.as_u64());
-            let has_method = value.get("method").is_some();
-            let has_result_or_error =
-                value.get("result").is_some() || value.get("error").is_some();
-            if let Some(id) = maybe_id {
-                if has_result_or_error {
-                    if let Some(tx) = session_clone.pending.lock().await.remove(&id) {
-                        let _ = tx.send(value);
+            // Handle stream events specially for real-time updates
+            let msg_type = msg.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if msg_type == "stream_event" {
+                if let Some(event) = msg.get("event") {
+                    let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
+
+                    if event_type == "content_block_start" {
+                        // Start a new message block
+                        let block_type = event.get("content_block")
+                            .and_then(|b| b.get("type"))
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("");
+
+                        if block_type == "text" {
+                            let msg_id = format!("msg-{}", item_counter);
+                            item_counter += 1;
+                            current_message_id = Some(msg_id.clone());
+
+                            let _ = app_handle_stdout.emit("app-server-event", AppServerEvent {
+                                workspace_id: workspace_id_stdout.clone(),
+                                message: json!({
+                                    "method": "item/started",
+                                    "params": {
+                                        "threadId": thread_id_stdout,
+                                        "item": {
+                                            "id": msg_id,
+                                            "type": "agentMessage",
+                                        }
+                                    }
+                                }),
+                            });
+                        }
+                    } else if event_type == "content_block_delta" {
+                        if let Some(delta) = event.get("delta") {
+                            let delta_type = delta.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                            if delta_type == "text_delta" {
+                                let text = delta.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                                if let Some(ref msg_id) = current_message_id {
+                                    let _ = app_handle_stdout.emit("app-server-event", AppServerEvent {
+                                        workspace_id: workspace_id_stdout.clone(),
+                                        message: json!({
+                                            "method": "item/agentMessage/delta",
+                                            "params": {
+                                                "threadId": thread_id_stdout,
+                                                "itemId": msg_id,
+                                                "delta": text,
+                                            }
+                                        }),
+                                    });
+                                }
+                            }
+                        }
+                    } else if event_type == "content_block_stop" {
+                        // Message block completed - will be finalized when we get the full assistant message
                     }
-                } else if has_method {
-                    let payload = AppServerEvent {
-                        workspace_id: workspace_id.clone(),
-                        message: value,
-                    };
-                    let _ = app_handle_clone.emit("app-server-event", payload);
-                } else if let Some(tx) = session_clone.pending.lock().await.remove(&id) {
-                    let _ = tx.send(value);
                 }
-            } else if has_method {
-                let payload = AppServerEvent {
-                    workspace_id: workspace_id.clone(),
-                    message: value,
-                };
-                let _ = app_handle_clone.emit("app-server-event", payload);
+                continue;
+            }
+
+            // Handle full messages
+            let events = convert_claude_message_to_event(
+                &workspace_id_stdout,
+                &thread_id_stdout,
+                &msg,
+                &mut item_counter,
+            );
+
+            for event in events {
+                let _ = app_handle_stdout.emit("app-server-event", AppServerEvent {
+                    workspace_id: workspace_id_stdout.clone(),
+                    message: event,
+                });
             }
         }
     });
 
-    let workspace_id = entry.id.clone();
-    let app_handle_clone = app_handle.clone();
-    tauri::async_runtime::spawn(async move {
+    // Stream stderr
+    let app_handle_stderr = app_handle.clone();
+    let workspace_id_stderr = workspace_id.clone();
+    let stderr_handle = tauri::async_runtime::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             if line.trim().is_empty() {
                 continue;
             }
-            let payload = AppServerEvent {
-                workspace_id: workspace_id.clone(),
+            let _ = app_handle_stderr.emit("app-server-event", AppServerEvent {
+                workspace_id: workspace_id_stderr.clone(),
                 message: json!({
                     "method": "claude/stderr",
-                    "params": { "message": line },
+                    "params": { "message": line }
                 }),
-            };
-            let _ = app_handle_clone.emit("app-server-event", payload);
+            });
         }
     });
 
-    let init_params = json!({
-        "clientInfo": {
-            "name": "claude_monitor",
-            "title": "ClaudeMonitor",
-            "version": "0.1.0"
-        }
-    });
-    session.send_request("initialize", init_params).await?;
-    session.send_notification("initialized", None).await?;
+    // Wait for the process to complete
+    let status = child.wait().await.map_err(|e| e.to_string())?;
 
-    let payload = AppServerEvent {
-        workspace_id: entry.id.clone(),
+    // Wait for stream handlers
+    let _ = stdout_handle.await;
+    let _ = stderr_handle.await;
+
+    // Emit turn completed
+    let _ = app_handle.emit("app-server-event", AppServerEvent {
+        workspace_id: workspace_id.clone(),
         message: json!({
-            "method": "claude/connected",
-            "params": { "workspaceId": entry.id.clone() }
+            "method": "turn/completed",
+            "params": {
+                "turn": {
+                    "threadId": thread_id_clone,
+                }
+            }
         }),
-    };
-    let _ = app_handle.emit("app-server-event", payload);
+    });
 
-    Ok(session)
+    if !status.success() {
+        return Err(format!("Claude process exited with status: {}", status));
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
 async fn list_workspaces(state: State<'_, AppState>) -> Result<Vec<WorkspaceInfo>, String> {
     let workspaces = state.workspaces.lock().await;
-    let sessions = state.sessions.lock().await;
+    let workspace_states = state.workspace_states.lock().await;
     let mut result = Vec::new();
     for entry in workspaces.values() {
         result.push(WorkspaceInfo {
@@ -304,7 +593,7 @@ async fn list_workspaces(state: State<'_, AppState>) -> Result<Vec<WorkspaceInfo
             name: entry.name.clone(),
             path: entry.path.clone(),
             claude_bin: entry.claude_bin.clone(),
-            connected: sessions.contains_key(&entry.id),
+            connected: workspace_states.contains_key(&entry.id),
         });
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
@@ -330,18 +619,34 @@ async fn add_workspace(
         claude_bin,
     };
 
-    let session = spawn_workspace_session(entry.clone(), app).await?;
+    // Save workspace
     {
         let mut workspaces = state.workspaces.lock().await;
         workspaces.insert(entry.id.clone(), entry.clone());
         let list: Vec<_> = workspaces.values().cloned().collect();
         write_workspaces(&state.storage_path, &list)?;
     }
-    state
-        .sessions
-        .lock()
-        .await
-        .insert(entry.id.clone(), session);
+
+    // Load existing threads for this workspace
+    let threads = read_threads(&state.storage_path, &entry.id);
+
+    // Create workspace state
+    {
+        let mut workspace_states = state.workspace_states.lock().await;
+        workspace_states.insert(entry.id.clone(), WorkspaceState {
+            entry: entry.clone(),
+            threads,
+        });
+    }
+
+    // Emit connected event
+    let _ = app.emit("app-server-event", AppServerEvent {
+        workspace_id: entry.id.clone(),
+        message: json!({
+            "method": "claude/connected",
+            "params": { "workspaceId": entry.id.clone() }
+        }),
+    });
 
     Ok(WorkspaceInfo {
         id: entry.id,
@@ -364,11 +669,7 @@ async fn remove_workspace(
         write_workspaces(&state.storage_path, &list)?;
     }
 
-    if let Some(session) = state.sessions.lock().await.remove(&id) {
-        let mut child = session.child.lock().await;
-        let _ = child.kill().await;
-    }
-
+    state.workspace_states.lock().await.remove(&id);
     Ok(())
 }
 
@@ -377,15 +678,36 @@ async fn start_thread(
     workspace_id: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let params = json!({
-        "cwd": session.entry.path,
-        "approvalPolicy": "on-request"
-    });
-    session.send_request("thread/start", params).await
+    let thread_id = Uuid::new_v4().to_string();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let thread = ThreadInfo {
+        id: thread_id.clone(),
+        workspace_id: workspace_id.clone(),
+        preview: None,
+        created_at: now,
+    };
+
+    // Save thread
+    {
+        let mut workspace_states = state.workspace_states.lock().await;
+        if let Some(ws) = workspace_states.get_mut(&workspace_id) {
+            ws.threads.insert(0, thread.clone());
+            write_threads(&state.storage_path, &workspace_id, &ws.threads)?;
+        }
+    }
+
+    Ok(json!({
+        "result": {
+            "thread": {
+                "id": thread_id,
+                "cwd": workspace_id,
+            }
+        }
+    }))
 }
 
 #[tauri::command]
@@ -394,32 +716,51 @@ async fn resume_thread(
     thread_id: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let params = json!({
-        "threadId": thread_id
-    });
-    session.send_request("thread/resume", params).await
+    let workspace_states = state.workspace_states.lock().await;
+    let ws = workspace_states.get(&workspace_id).ok_or("workspace not found")?;
+
+    let thread = ws.threads.iter().find(|t| t.id == thread_id);
+
+    Ok(json!({
+        "result": {
+            "thread": {
+                "id": thread_id,
+                "cwd": ws.entry.path,
+                "preview": thread.and_then(|t| t.preview.clone()),
+                "turns": [], // Claude Code manages its own session history
+            }
+        }
+    }))
 }
 
 #[tauri::command]
 async fn list_threads(
     workspace_id: String,
-    cursor: Option<String>,
-    limit: Option<u32>,
+    _cursor: Option<String>,
+    _limit: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let params = json!({
-        "cursor": cursor,
-        "limit": limit,
-    });
-    session.send_request("thread/list", params).await
+    let workspace_states = state.workspace_states.lock().await;
+
+    let threads = if let Some(ws) = workspace_states.get(&workspace_id) {
+        ws.threads.iter().map(|t| {
+            json!({
+                "id": t.id,
+                "cwd": ws.entry.path,
+                "preview": t.preview,
+                "createdAt": t.created_at,
+            })
+        }).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    Ok(json!({
+        "result": {
+            "data": threads,
+            "nextCursor": null,
+        }
+    }))
 }
 
 #[tauri::command]
@@ -428,14 +769,13 @@ async fn archive_thread(
     thread_id: String,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let params = json!({
-        "threadId": thread_id
-    });
-    session.send_request("thread/archive", params).await
+    let mut workspace_states = state.workspace_states.lock().await;
+    if let Some(ws) = workspace_states.get_mut(&workspace_id) {
+        ws.threads.retain(|t| t.id != thread_id);
+        write_threads(&state.storage_path, &workspace_id, &ws.threads)?;
+    }
+
+    Ok(json!({ "result": {} }))
 }
 
 #[tauri::command]
@@ -444,45 +784,59 @@ async fn send_user_message(
     thread_id: String,
     text: String,
     model: Option<String>,
-    effort: Option<String>,
+    _effort: Option<String>,
     access_mode: Option<String>,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let access_mode = access_mode.unwrap_or_else(|| "current".to_string());
-    let sandbox_policy = match access_mode.as_str() {
-        "full-access" => json!({
-            "type": "dangerFullAccess"
-        }),
-        "read-only" => json!({
-            "type": "readOnly"
-        }),
-        _ => json!({
-            "type": "workspaceWrite",
-            "writableRoots": [session.entry.path],
-            "networkAccess": true
-        }),
+    let entry = {
+        let workspace_states = state.workspace_states.lock().await;
+        workspace_states
+            .get(&workspace_id)
+            .map(|ws| ws.entry.clone())
+            .ok_or("workspace not found")?
     };
 
-    let approval_policy = if access_mode == "full-access" {
-        "never"
-    } else {
-        "on-request"
-    };
+    let permission_mode = access_mode.unwrap_or_else(|| "current".to_string());
 
-    let params = json!({
-        "threadId": thread_id,
-        "input": [{ "type": "text", "text": text }],
-        "cwd": session.entry.path,
-        "approvalPolicy": approval_policy,
-        "sandboxPolicy": sandbox_policy,
-        "model": model,
-        "effort": effort,
+    // Update thread preview with first message
+    {
+        let mut workspace_states = state.workspace_states.lock().await;
+        if let Some(ws) = workspace_states.get_mut(&workspace_id) {
+            if let Some(thread) = ws.threads.iter_mut().find(|t| t.id == thread_id) {
+                if thread.preview.is_none() {
+                    thread.preview = Some(text.chars().take(100).collect());
+                    write_threads(&state.storage_path, &workspace_id, &ws.threads)?;
+                }
+            }
+        }
+    }
+
+    // Run claude in the background
+    let entry_clone = entry.clone();
+    let thread_id_clone = thread_id.clone();
+    let text_clone = text.clone();
+    let model_clone = model.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let _ = run_claude_turn(
+            &entry_clone,
+            &thread_id_clone,
+            &text_clone,
+            model_clone.as_deref(),
+            &permission_mode,
+            false, // Not a resume, it's a new message in the session
+            app,
+        ).await;
     });
-    session.send_request("turn/start", params).await
+
+    Ok(json!({
+        "result": {
+            "turn": {
+                "threadId": thread_id,
+            }
+        }
+    }))
 }
 
 #[tauri::command]
@@ -490,63 +844,129 @@ async fn start_review(
     workspace_id: String,
     thread_id: String,
     target: Value,
-    delivery: Option<String>,
+    _delivery: Option<String>,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let mut params = Map::new();
-    params.insert("threadId".to_string(), json!(thread_id));
-    params.insert("target".to_string(), target);
-    if let Some(delivery) = delivery {
-        params.insert("delivery".to_string(), json!(delivery));
-    }
-    session
-        .send_request("review/start", Value::Object(params))
-        .await
+    let entry = {
+        let workspace_states = state.workspace_states.lock().await;
+        workspace_states
+            .get(&workspace_id)
+            .map(|ws| ws.entry.clone())
+            .ok_or("workspace not found")?
+    };
+
+    // Build review prompt based on target
+    let prompt = match target.get("type").and_then(|t| t.as_str()) {
+        Some("uncommittedChanges") => "Review the uncommitted changes in this repository".to_string(),
+        Some("baseBranch") => {
+            let branch = target.get("branch").and_then(|b| b.as_str()).unwrap_or("main");
+            format!("Review the changes compared to branch {}", branch)
+        }
+        Some("commit") => {
+            let sha = target.get("sha").and_then(|s| s.as_str()).unwrap_or("");
+            format!("Review commit {}", sha)
+        }
+        Some("custom") => {
+            target.get("instructions").and_then(|i| i.as_str()).unwrap_or("Review this code").to_string()
+        }
+        _ => "Review the current changes".to_string(),
+    };
+
+    tauri::async_runtime::spawn(async move {
+        let _ = run_claude_turn(
+            &entry,
+            &thread_id,
+            &prompt,
+            None,
+            "current",
+            false,
+            app,
+        ).await;
+    });
+
+    Ok(json!({
+        "result": {
+            "review": {
+                "threadId": thread_id,
+            }
+        }
+    }))
 }
+
 #[tauri::command]
 async fn model_list(
-    workspace_id: String,
-    state: State<'_, AppState>,
+    _workspace_id: String,
+    _state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let params = json!({});
-    session.send_request("model/list", params).await
+    // Return available Claude models
+    Ok(json!({
+        "result": {
+            "data": [
+                {
+                    "id": "claude-sonnet-4-20250514",
+                    "model": "claude-sonnet-4-20250514",
+                    "displayName": "Claude Sonnet 4",
+                    "description": "Fast and capable model for most tasks",
+                    "supportedReasoningEfforts": [],
+                    "defaultReasoningEffort": "",
+                    "isDefault": true,
+                },
+                {
+                    "id": "claude-opus-4-20250514",
+                    "model": "claude-opus-4-20250514",
+                    "displayName": "Claude Opus 4",
+                    "description": "Most capable model for complex tasks",
+                    "supportedReasoningEfforts": [],
+                    "defaultReasoningEffort": "",
+                    "isDefault": false,
+                },
+                {
+                    "id": "sonnet",
+                    "model": "sonnet",
+                    "displayName": "Claude Sonnet (Latest)",
+                    "description": "Latest Sonnet model",
+                    "supportedReasoningEfforts": [],
+                    "defaultReasoningEffort": "",
+                    "isDefault": false,
+                },
+                {
+                    "id": "opus",
+                    "model": "opus",
+                    "displayName": "Claude Opus (Latest)",
+                    "description": "Latest Opus model",
+                    "supportedReasoningEfforts": [],
+                    "defaultReasoningEffort": "",
+                    "isDefault": false,
+                },
+            ]
+        }
+    }))
 }
 
 #[tauri::command]
 async fn skills_list(
-    workspace_id: String,
-    state: State<'_, AppState>,
+    _workspace_id: String,
+    _state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    let params = json!({
-        "cwd": session.entry.path
-    });
-    session.send_request("skills/list", params).await
+    // Claude Code doesn't have the same skills concept
+    Ok(json!({
+        "result": {
+            "skills": []
+        }
+    }))
 }
 
 #[tauri::command]
 async fn respond_to_server_request(
-    workspace_id: String,
-    request_id: u64,
-    result: Value,
-    state: State<'_, AppState>,
+    _workspace_id: String,
+    _request_id: u64,
+    _result: Value,
+    _state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let sessions = state.sessions.lock().await;
-    let session = sessions
-        .get(&workspace_id)
-        .ok_or("workspace not connected")?;
-    session.send_response(request_id, result).await
+    // Claude Code handles approvals differently - via permission-mode flag
+    // This is kept for API compatibility but doesn't do anything
+    Ok(())
 }
 
 #[tauri::command]
@@ -563,8 +983,27 @@ async fn connect_workspace(
             .ok_or("workspace not found")?
     };
 
-    let session = spawn_workspace_session(entry.clone(), app).await?;
-    state.sessions.lock().await.insert(entry.id, session);
+    // Load threads for this workspace
+    let threads = read_threads(&state.storage_path, &id);
+
+    // Create workspace state
+    {
+        let mut workspace_states = state.workspace_states.lock().await;
+        workspace_states.insert(id.clone(), WorkspaceState {
+            entry: entry.clone(),
+            threads,
+        });
+    }
+
+    // Emit connected event
+    let _ = app.emit("app-server-event", AppServerEvent {
+        workspace_id: id.clone(),
+        message: json!({
+            "method": "claude/connected",
+            "params": { "workspaceId": id }
+        }),
+    });
+
     Ok(())
 }
 
